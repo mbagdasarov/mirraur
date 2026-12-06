@@ -1,0 +1,1851 @@
+#!/usr/bin/env python3
+"""mirraur - upgrade AUR packages from a git mirror of the AUR.
+
+Meant for when aur.archlinux.org is unreachable. By default it uses the
+official GitHub mirror (github.com/archlinux/aur), where every AUR package
+is one branch named after its pkgbase, with the same commits as the AUR.
+
+Packages are built from the exact same PKGBUILDs with plain makepkg and
+installed with pacman -U. Nothing about the version (epoch:pkgver-pkgrel),
+package name, pkgbase or install reason is changed, so yay, paru and pamac
+keep seeing them as ordinary AUR packages and keep updating them normally
+once the AUR is reachable again.
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import textwrap
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11
+    tomllib = None
+
+DEFAULT_MIRROR = "https://github.com/archlinux/aur.git"
+ARCH = os.uname().machine
+VCS_RE = re.compile(r"-(git|svn|hg|bzr|darcs|fossil|cvs)$")
+NAME_RE = re.compile(r"^[A-Za-z0-9@_+][A-Za-z0-9@._+-]*$")
+XDG_CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+CACHE = XDG_CACHE / "mirraur"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "mirraur" / "config.toml"
+USER = os.environ.get("USER") or os.getlogin()
+GIT_ENV = {**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
+
+# Clones other AUR helpers keep. Used as the "before" side when reviewing
+# PKGBUILD changes for a package mirraur has not built itself yet.
+DEFAULT_REVIEW_DIRS = [
+    "{cache}/yay/{pkgbase}",
+    "{cache}/paru/clone/{pkgbase}",
+    "/var/tmp/pamac-build-{user}/{pkgbase}",
+]
+
+
+# --------------------------------------------------------------------------
+# Output helpers
+
+TTY = sys.stdout.isatty()
+
+
+def color(code: str, s: str) -> str:
+    return f"\033[{code}m{s}\033[0m" if TTY else s
+
+
+def msg(s: str) -> None:
+    print(color("1;34", "::") + " " + color("1", s), flush=True)
+
+
+def warn(s: str) -> None:
+    print(color("1;33", "warning:") + " " + s, file=sys.stderr, flush=True)
+
+
+def error(s: str) -> None:
+    print(color("1;31", "error:") + " " + s, file=sys.stderr, flush=True)
+
+
+class Fatal(Exception):
+    pass
+
+
+def run(cmd, *, check=True, capture=True, cwd=None, env=None, binary=False, input=None):
+    return subprocess.run(
+        cmd, check=check, capture_output=capture, cwd=cwd, env=env, text=not binary, input=input
+    )
+
+
+def ask(question: str, choices: str = "Yn") -> str:
+    """Ask a one-letter question. The uppercase choice is the default."""
+    default = next((c for c in choices if c.isupper()), choices[0]).lower()
+    hint = "/".join(choices)
+    while True:
+        try:
+            ans = input(color("1;34", "::") + f" {color('1', question)} [{hint}] ").strip().lower()
+        except EOFError:
+            ans = ""
+        ans = ans[:1] or default
+        if ans in choices.lower():
+            return ans
+
+
+def page(text: str) -> None:
+    if not TTY:
+        print(text)
+        return
+    pager = shlex.split(os.environ.get("PAGER") or "less -R")
+    try:
+        subprocess.run(pager, input=text, text=True)
+    except FileNotFoundError:
+        print(text)
+
+
+# --------------------------------------------------------------------------
+# Config
+
+@dataclass
+class Config:
+    mirror: str = DEFAULT_MIRROR
+    builddir: Path | None = None     # None: /tmp/mirraur-<uid> if /tmp is a tmpfs, else ~/.cache/mirraur/build
+    repo: Path = CACHE / "mirror.git"
+    ignore: list[str] = field(default_factory=list)
+    makepkg_args: list[str] = field(default_factory=list)
+    sudo: str = "sudo"
+    review_dirs: list[str] = field(default_factory=lambda: list(DEFAULT_REVIEW_DIRS))
+    keep_built: bool | None = None   # None: follow KeepBuiltPkgs in /etc/pamac.conf
+    backend: str = "auto"            # auto: pamac if installed, else pacman; or "pamac" / "pacman"
+    pamac: str = "pamac"             # pamac command
+    clean_build: bool | str | None = None  # delete a package's build files after installing it;
+                                           # None / "auto": only when the build dir is on a tmpfs
+
+    @classmethod
+    def load(cls, path: Path) -> "Config":
+        cfg = cls()
+        if not path.exists():
+            return cfg
+        if tomllib is None:
+            warn(f"Python {sys.version_info[0]}.{sys.version_info[1]} has no tomllib; ignoring {path}")
+            return cfg
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+        for key, val in data.items():
+            if not hasattr(cfg, key):
+                warn(f"{path}: unknown option '{key}'")
+                continue
+            if key in ("builddir", "repo"):
+                val = Path(os.path.expanduser(val))
+            setattr(cfg, key, val)
+        return cfg
+
+
+# --------------------------------------------------------------------------
+# Build directory
+
+TMP_BUILDDIR = Path("/tmp") / f"mirraur-{os.getuid()}"
+
+
+def fs_type(path: Path) -> str:
+    """Filesystem type of the mount that holds path (which need not exist yet)."""
+    path = path.resolve()
+    best, fstype = None, ""
+    try:
+        mounts = open("/proc/self/mounts").read().splitlines()
+    except OSError:
+        return ""
+    for line in mounts:
+        f = line.split()
+        if len(f) < 3:
+            continue
+        mnt = Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[1]))
+        if (mnt == path or mnt in path.parents) and (best is None or len(str(mnt)) >= len(str(best))):
+            best, fstype = mnt, f[2]
+    return fstype
+
+
+def default_builddir() -> Path:
+    """Build in RAM when /tmp is a tmpfs: nothing piles up, and a reboot clears it."""
+    return TMP_BUILDDIR if fs_type(Path("/tmp")) == "tmpfs" else CACHE / "build"
+
+
+def private_dir(d: Path) -> None:
+    """Create d as a directory only we can use. /tmp is shared: someone else could have
+    created the path first, so refuse anything that is not our own real directory."""
+    try:
+        d.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise Fatal(f"{d} is not a directory owned by you; refusing to build there "
+                    "(set another one with --builddir or 'builddir' in the config)")
+    if st.st_mode & 0o077:
+        os.chmod(d, 0o700)
+
+
+# --------------------------------------------------------------------------
+# pacman side
+
+@dataclass
+class LocalPkg:
+    name: str
+    version: str
+    base: str
+    groups: list[str]
+
+
+def pamac_flag(name: str, path: str = "/etc/pamac.conf") -> bool:
+    """True if a boolean option is enabled (present and not commented) in pamac.conf."""
+    try:
+        return any(line.split("#")[0].strip() == name for line in open(path))
+    except OSError:
+        return False
+
+
+def pacman_conf(key: str) -> list[str]:
+    r = run(["pacman-conf", key], check=False)
+    return [line.strip() for line in r.stdout.splitlines() if line.strip()]
+
+
+def read_desc(path: Path) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    key = None
+    for line in path.read_text(errors="replace").splitlines():
+        if line.startswith("%") and line.endswith("%"):
+            key = line[1:-1]
+            out[key] = []
+        elif line and key:
+            out[key].append(line)
+        else:
+            key = None
+    return out
+
+
+class PM:
+    """System package operations: pamac when it is installed, pacman otherwise.
+
+    Everything that changes the system, and every repo query pamac can answer, goes
+    through pamac when present. Two read-only dependency checks have no pamac
+    equivalent and always use pacman: -T (is a dependency satisfied) and -Sddp (can a
+    repo provide it). Installed versions and package file metadata are read directly.
+    """
+    pamac: list[str] | None = None
+    sudo: list[str] = ["sudo"]
+
+    @classmethod
+    def setup(cls, cfg: "Config") -> None:
+        cls.sudo = shlex.split(cfg.sudo)
+        exe = shlex.split(cfg.pamac)
+        found = bool(exe) and shutil.which(exe[0]) is not None
+        if cfg.backend not in ("auto", "pamac", "pacman"):
+            raise Fatal(f"backend must be auto, pamac or pacman, not '{cfg.backend}'")
+        if cfg.backend == "pamac" and not found:
+            raise Fatal(f"backend = pamac, but '{cfg.pamac}' was not found")
+        cls.pamac = exe if found and cfg.backend != "pacman" else None
+
+    @classmethod
+    def query(cls, *args: str):
+        """Run a read-only pamac command (C locale, so its output can be parsed)."""
+        return run([*cls.pamac, *args], check=False, env={**os.environ, "LC_ALL": "C"})
+
+
+def local_db() -> dict[str, LocalPkg]:
+    """All installed packages, read straight from pacman's local database."""
+    dbpath = Path((pacman_conf("DBPath") or ["/var/lib/pacman/"])[0]) / "local"
+    pkgs = {}
+    for d in dbpath.iterdir():
+        desc = d / "desc"
+        if not desc.is_file():
+            continue
+        f = read_desc(desc)
+        name = (f.get("NAME") or [""])[0]
+        if name:
+            pkgs[name] = LocalPkg(
+                name=name,
+                version=f["VERSION"][0],
+                base=(f.get("BASE") or [name])[0],  # %BASE% is what yay/pamac use too
+                groups=f.get("GROUPS", []),
+            )
+    return pkgs
+
+
+def foreign_packages() -> dict[str, LocalPkg]:
+    """Installed packages not found in any sync repo (what yay/pamac call AUR packages)."""
+    if PM.pamac:
+        names = set(PM.query("list", "--foreign", "--quiet").stdout.split())
+    else:
+        names = set(run(["pacman", "-Qqm"], check=False).stdout.split())
+    return {n: p for n, p in local_db().items() if n in names}
+
+
+def installed_names() -> set[str]:
+    return set(local_db())
+
+
+def installed_version(name: str) -> str | None:
+    p = local_db().get(name)
+    return p.version if p else None
+
+
+def pkg_file_info(path: str) -> dict[str, list[str]]:
+    """Metadata (.PKGINFO) of a built package file."""
+    out: dict[str, list[str]] = {}
+    r = run(["bsdtar", "-xOqf", path, ".PKGINFO"], check=False)
+    for line in r.stdout.splitlines():
+        if " = " in line and not line.startswith("#"):
+            k, v = line.split(" = ", 1)
+            out.setdefault(k, []).append(v)
+    return out
+
+
+def vercmp(a: str, b: str) -> int:
+    return int(run(["vercmp", a, b]).stdout.strip())
+
+
+class _VerKey:
+    """Sort key that orders version strings the way pacman does."""
+    def __init__(self, v: str):
+        self.v = v
+
+    def __lt__(self, other: "_VerKey") -> bool:
+        return vercmp(self.v, other.v) < 0
+
+
+def unsatisfied(deps: list[str]) -> set[str]:
+    """Dependency strings not satisfied by installed packages (pacman -T)."""
+    if not deps:
+        return set()
+    r = run(["pacman", "-T", "--", *deps], check=False)
+    return set(r.stdout.split("\n")) - {""}
+
+
+_repo_cache: dict[str, bool] = {}
+
+
+def in_repos(dep: str) -> bool:
+    """True if a sync repo can satisfy the dependency (makepkg -s will install it)."""
+    if dep not in _repo_cache:
+        r = run(["pacman", "-Sddp", "--print-format", "%n", "--", dep], check=False)
+        _repo_cache[dep] = r.returncode == 0
+    return _repo_cache[dep]
+
+
+def dep_name(dep: str) -> str:
+    return re.split(r"[<>=]", dep, maxsplit=1)[0].strip()
+
+
+# --------------------------------------------------------------------------
+# .SRCINFO
+
+class SrcInfo:
+    def __init__(self, text: str):
+        self.base: dict[str, list[str]] = {}
+        self.pkgs: dict[str, dict[str, list[str]]] = {}
+        self.pkgbase = ""
+        cur = None
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, val = line.partition("=")
+            key, val = key.strip(), val.strip()
+            if key == "pkgbase":
+                self.pkgbase, cur = val, self.base
+            elif key == "pkgname":
+                cur = self.pkgs.setdefault(val, {})
+            elif cur is not None:
+                cur.setdefault(key, []).append(val)
+
+    def _one(self, key: str) -> str:
+        return (self.base.get(key) or [""])[0]
+
+    @property
+    def version(self) -> str:
+        """Full version exactly as makepkg writes it into the package."""
+        epoch = self._one("epoch")
+        ver = f"{self._one('pkgver')}-{self._one('pkgrel')}"
+        return f"{epoch}:{ver}" if epoch and epoch != "0" else ver
+
+    def get(self, pkg: str | None, key: str) -> list[str]:
+        """A field for one package: package-section overrides replace base values."""
+        out = []
+        for k in (key, f"{key}_{ARCH}"):
+            sect = self.pkgs.get(pkg, {}) if pkg else {}
+            vals = sect[k] if k in sect else self.base.get(k, [])
+            out += [v for v in vals if v]
+        return out
+
+    def deps(self, names: list[str], nocheck: bool) -> list[str]:
+        out = self.get(None, "makedepends")
+        if not nocheck:
+            out += self.get(None, "checkdepends")
+        for n in names:
+            out += self.get(n, "depends")
+        return list(dict.fromkeys(out))
+
+    def provides(self, names: list[str]) -> set[str]:
+        out = set(names)
+        for n in names:
+            out |= {dep_name(p) for p in self.get(n, "provides")}
+        return out
+
+
+# --------------------------------------------------------------------------
+# Mirror (a local bare repo that caches what we fetched)
+
+class Mirror:
+    NOT_FOUND = ("couldn't find remote ref", "not found", "does not exist")
+
+    def __init__(self, url: str, repo: Path):
+        self.url = url
+        self.repo = repo
+        self.per_repo = "{pkgbase}" in url
+        if not (repo / "HEAD").exists():
+            repo.mkdir(parents=True, exist_ok=True)
+            self.git("init", "--bare", "--quiet")
+
+    def git(self, *args, check=True, binary=False):
+        return run(["git", "--git-dir", str(self.repo), *args],
+                   check=check, env=GIT_ENV, binary=binary)
+
+    def fetch(self, pkgbases) -> dict[str, str]:
+        """Fetch the latest commit of each pkgbase. Returns {pkgbase: sha}; missing ones are left out."""
+        pending = [p for p in dict.fromkeys(pkgbases) if NAME_RE.match(p)]
+        if not pending:
+            return {}
+        fetched = []
+        if self.per_repo:
+            # One repository per package, e.g. https://example.org/{pkgbase}.git
+            for p in pending:
+                r = self.git("fetch", "--depth=1", "--no-tags", "--quiet",
+                             self.url.format(pkgbase=p), f"+HEAD:refs/heads/{p}", check=False)
+                if r.returncode == 0:
+                    fetched.append(p)
+                elif not any(s in r.stderr for s in self.NOT_FOUND):
+                    raise Fatal(f"fetching {p} from mirror failed:\n{r.stderr.strip()}")
+        else:
+            # One repository, one branch per pkgbase. A single fetch only asks the server
+            # for the refs we name, but git aborts on the first missing one, so drop it and retry.
+            while pending:
+                specs = [f"+refs/heads/{p}:refs/heads/{p}" for p in pending]
+                r = self.git("fetch", "--depth=1", "--no-tags", "--quiet", self.url, *specs, check=False)
+                if r.returncode == 0:
+                    fetched = pending
+                    break
+                m = re.search(r"couldn't find remote ref refs/heads/(\S+)", r.stderr)
+                if not m or m.group(1) not in pending:
+                    raise Fatal(f"fetching from mirror {self.url} failed:\n{r.stderr.strip()}")
+                pending.remove(m.group(1))
+        if not fetched:
+            return {}
+        shas = self.git("rev-parse", *[f"refs/heads/{p}" for p in fetched]).stdout.split()
+        return dict(zip(fetched, shas))
+
+    def show(self, sha: str, path: str) -> str | None:
+        r = self.git("show", f"{sha}:{path}", check=False)
+        return r.stdout if r.returncode == 0 else None
+
+    def export(self, sha: str, dest: Path) -> None:
+        data = self.git("archive", "--format=tar", sha, binary=True).stdout
+        extract_tar(data, dest)
+
+    def built_sha(self, pkgbase: str) -> str | None:
+        r = self.git("rev-parse", "--verify", "--quiet", f"refs/mirraur/built/{pkgbase}^{{commit}}", check=False)
+        return r.stdout.strip() or None
+
+    def mark_built(self, pkgbase: str, sha: str) -> None:
+        # Keeping a ref also keeps the objects, so the next review can diff against it.
+        self.git("update-ref", f"refs/mirraur/built/{pkgbase}", sha)
+
+
+def extract_tar(data: bytes, dest: Path) -> None:
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(data)) as tf:
+        try:
+            tf.extractall(dest, filter="data")
+        except TypeError:  # very old Python without extraction filters
+            tf.extractall(dest)
+
+
+# --------------------------------------------------------------------------
+# Search index
+#
+# The mirror has no search API, only branches. The index keeps:
+#   - every branch (pkgbase -> commit), from one `git ls-remote` (~12 MB, under a second);
+#   - the parsed .SRCINFO (version, pkgnames, descriptions, provides) of the packages looked
+#     at so far, or of all of them once `search --update-index` was run ("full" index).
+# .SRCINFO files are fetched without the rest of each package: commits and trees first
+# (blob:none filter), then only the .SRCINFO blobs, into a throwaway partial clone.
+
+INDEX_MAX_AGE = 3600     # seconds before the branch list is fetched again
+INDEX_BATCH = 2000       # packages per fetch
+INDEX_WORKERS = 4        # parallel fetches
+
+
+def read_batch(out: bytes) -> list[tuple[str, bytes] | None]:
+    """Parse `git cat-file --batch` output into (type, content) per input line; None if missing."""
+    res, pos = [], 0
+    while pos < len(out):
+        nl = out.index(b"\n", pos)
+        head = out[pos:nl].split()
+        pos = nl + 1
+        if len(head) != 3:  # "<name> missing" / "<name> ambiguous"
+            res.append(None)
+            continue
+        size = int(head[2])
+        res.append((head[1].decode(), out[pos:pos + size]))
+        pos += size + 1
+    return res
+
+
+def tree_entry(tree: bytes, name: bytes, hashlen: int) -> str | None:
+    """Object id of one entry in a raw git tree object."""
+    pos = 0
+    while pos < len(tree):
+        sp = tree.index(b" ", pos)
+        nul = tree.index(b"\0", sp)
+        if tree[sp + 1:nul] == name:
+            return tree[nul + 1:nul + 1 + hashlen].hex()
+        pos = nul + 1 + hashlen
+    return None
+
+
+def fetch_srcinfo_batch(url: str, items: list[tuple[str, str]]) -> dict[str, str | None]:
+    """{pkgbase: .SRCINFO text, or None if it has none} for (pkgbase, commit) pairs."""
+    with tempfile.TemporaryDirectory(prefix="mirraur-index-") as tmp:
+        def git(*args, **kw):
+            return run(["git", "--git-dir", tmp, *args], env={**GIT_ENV, "GIT_NO_LAZY_FETCH": "1"}, **kw)
+
+        def fetch(oids: list[str], config: tuple = (), opts: tuple = ()) -> None:
+            # Asks for objects by id. One unavailable id (e.g. a branch force-pushed since the
+            # listing) fails the whole fetch, so split until it's isolated, then skip it.
+            r = git(*config, "fetch", *opts, "--quiet", "--no-tags", "--no-write-fetch-head",
+                    "--recurse-submodules=no", "--filter=blob:none", "--stdin", "origin",
+                    input="".join(o + "\n" for o in oids), check=False)
+            if r.returncode != 0 and len(oids) > 1:
+                fetch(oids[:len(oids) // 2], config, opts)
+                fetch(oids[len(oids) // 2:], config, opts)
+
+        git("init", "--bare", "--quiet")
+        for k, v in (("remote.origin.url", url), ("remote.origin.promisor", "true"),
+                     ("remote.origin.partialclonefilter", "blob:none"),
+                     ("extensions.partialClone", "origin"), ("gc.auto", "0")):
+            git("config", k, v)
+        fetch([sha for _, sha in items], opts=("--depth=1",))
+        hashlen = len(items[0][1]) // 2
+        trees = read_batch(git("cat-file", "--batch", binary=True,
+                               input="".join(f"{sha}^{{tree}}\n" for _, sha in items).encode()).stdout)
+        blobs = {}
+        for (base, _), t in zip(items, trees):
+            if t and t[0] == "tree" and (oid := tree_entry(t[1], b".SRCINFO", hashlen)):
+                blobs[base] = oid
+        out: dict[str, str | None] = {}
+        if blobs:
+            fetch(list(dict.fromkeys(blobs.values())), config=("-c", "fetch.negotiationAlgorithm=noop"))
+            texts = read_batch(git("cat-file", "--batch", binary=True,
+                                   input="".join(o + "\n" for o in blobs.values()).encode()).stdout)
+            for base, t in zip(blobs, texts):
+                out[base] = t[1].decode(errors="replace") if t and t[0] == "blob" else None
+        fetched = {base for base, t in zip((b for b, _ in items), trees) if t}
+        return {b: out.get(b) for b, _ in items if b in fetched}
+
+
+class Index:
+    def __init__(self, url: str, path: Path = CACHE / "index.json"):
+        self.url, self.path = url, path
+        self.supported = "{pkgbase}" not in url  # one repo per package: nothing to list
+        self.heads: dict[str, str] = {}          # pkgbase -> commit
+        self.pkgs: dict[str, dict] = {}          # pkgbase -> {sha, version, names: {pkgname: {desc, provides}}}
+        self.full = False                        # .SRCINFO of every branch is kept up to date
+        self.updated = 0.0
+        try:
+            data = json.loads(path.read_text())
+            if data.get("mirror") == url and data.get("format") == 1:
+                self.heads, self.pkgs = data["heads"], data["pkgs"]
+                self.full, self.updated = data["full"], data["updated"]
+        except (OSError, ValueError, KeyError):
+            pass
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"format": 1, "mirror": self.url, "full": self.full,
+                                   "updated": self.updated, "heads": self.heads, "pkgs": self.pkgs},
+                                  separators=(",", ":"), ensure_ascii=False))
+        os.replace(tmp, self.path)
+
+    def refresh(self, force: bool = False) -> None:
+        """Re-list the mirror's branches if the list is old; keep a full index complete."""
+        if not self.supported or (not force and time.time() - self.updated < INDEX_MAX_AGE):
+            return
+        r = run(["git", "ls-remote", "--heads", self.url], check=False, env=GIT_ENV)
+        if r.returncode != 0:
+            if not self.heads:
+                raise Fatal(f"listing the mirror's packages failed:\n{r.stderr.strip()}")
+            warn("listing the mirror's packages failed; using the list from "
+                 + time.strftime("%Y-%m-%d %H:%M", time.localtime(self.updated)))
+            return
+        heads = {}
+        for line in r.stdout.splitlines():
+            sha, _, ref = line.partition("\t")
+            name = ref.removeprefix("refs/heads/")
+            if NAME_RE.match(name):
+                heads[name] = sha
+        self.heads, self.updated = heads, time.time()
+        self.pkgs = {b: e for b, e in self.pkgs.items() if b in heads}
+        if self.full:
+            self.ensure(heads)
+        self.save()
+
+    def ensure(self, bases) -> None:
+        """Fetch the .SRCINFO of these pkgbases where it's missing or outdated."""
+        todo = [(b, self.heads[b]) for b in bases
+                if b in self.heads and self.pkgs.get(b, {}).get("sha") != self.heads[b]]
+        if not todo:
+            return
+        batches = [todo[i:i + INDEX_BATCH] for i in range(0, len(todo), INDEX_BATCH)]
+        show = len(todo) > INDEX_BATCH and sys.stderr.isatty()
+        if len(todo) > INDEX_BATCH:  # stderr: keep `search -q` output clean
+            print(color("1;34", "::") + " " + color("1", f"Fetching package details of {len(todo)} "
+                  "packages from the mirror..."), file=sys.stderr, flush=True)
+        done = 0
+        with ThreadPoolExecutor(INDEX_WORKERS) as pool:
+            for res in pool.map(lambda b: fetch_srcinfo_batch(self.url, b), batches):
+                for base, text in res.items():
+                    self.pkgs[base] = self.entry(self.heads[base], text)
+                done += 1
+                if done % 10 == 0:  # an interrupted run resumes from here
+                    self.save()
+                if show:
+                    print(f"\r   {min(done * INDEX_BATCH, len(todo))}/{len(todo)}",
+                          end="", file=sys.stderr, flush=True)
+        if show:
+            print(file=sys.stderr)
+        missed = len(todo) - sum(1 for b, sha in todo if self.pkgs.get(b, {}).get("sha") == sha)
+        if missed:
+            warn(f"could not fetch {missed} package{'s' if missed != 1 else ''} from the mirror")
+        self.save()
+
+    @staticmethod
+    def entry(sha: str, text: str | None) -> dict:
+        if text is None:
+            return {"sha": sha, "version": None, "names": {}}
+        info = SrcInfo(text)
+        return {"sha": sha, "version": info.version,
+                "names": {n: {"desc": " ".join(info.get(n, "pkgdesc")),
+                              "provides": [dep_name(p) for p in info.get(n, "provides")]}
+                          for n in info.pkgs}}
+
+    def build(self) -> None:
+        """Make the index full: the .SRCINFO of every package, kept up to date by refresh()."""
+        if not self.supported:
+            raise Fatal("a mirror with one repo per package ({pkgbase} URL) can't be listed or indexed")
+        self.refresh(force=True)
+        self.ensure(self.heads)
+        self.full = True
+        self.save()
+
+    def base_of(self, pkgname: str) -> str | None:
+        """The pkgbase that builds this package name, as far as the index knows."""
+        if pkgname in self.heads:
+            return pkgname
+        return next((b for b, e in self.pkgs.items() if pkgname in e["names"]), None)
+
+    def search(self, terms: list[str]) -> list[tuple[str, str]]:
+        """(pkgname, pkgbase) matching every term in the name or, with a full index, the
+        description; case-insensitive. Without a full index only pkgbase names are searched,
+        and the details of matching packages are fetched as needed."""
+        terms = [t.lower() for t in terms]
+        if not self.full:
+            bases = [b for b in self.heads if all(t in b.lower() for t in terms)]
+            self.ensure(bases)
+            hits = [(n, b) for b in bases for n in self.pkgs.get(b, {}).get("names", {})]
+        else:
+            hits = [(n, b) for b, e in self.pkgs.items() for n, d in e["names"].items()
+                    if all(t in n.lower() or t in d["desc"].lower() for t in terms)]
+
+        def rank(hit):
+            n = hit[0].lower()
+            return (0 if n == " ".join(terms) else 1 if n.startswith(terms[0])
+                    else 2 if any(t in n for t in terms) else 3, n)
+        return sorted(hits, key=rank)
+
+
+# --------------------------------------------------------------------------
+# Planning
+
+@dataclass
+class Target:
+    pkgbase: str
+    sha: str
+    info: SrcInfo
+    names: list[str]            # pkgnames from this pkgbase to install
+    kind: str                   # upgrade | install | dep | devel
+    old: str | None = None      # installed version, if any
+    needs: set[str] = field(default_factory=set)  # pkgbases that must be built first
+    asdeps: set[str] = field(default_factory=set)  # names pulled in only as dependencies
+    ver: str | None = None      # real version of a VCS package, found by running pkgver()
+    local_dir: Path | None = None  # build from these files instead of the mirror
+
+    @property
+    def new(self) -> str:
+        return self.ver or self.info.version
+
+    def dir(self, cfg: "Config") -> Path:
+        return self.local_dir or cfg.builddir / self.pkgbase
+
+
+def load_target(mirror: Mirror, pkgbase: str, sha: str) -> SrcInfo | None:
+    text = mirror.show(sha, ".SRCINFO")
+    if text is None:
+        warn(f"{pkgbase}: no .SRCINFO on the mirror, skipping")
+        return None
+    return SrcInfo(text)
+
+
+def find_upgrades(mirror: Mirror, cfg: Config, args, verbose: bool = True) -> dict[str, Target]:
+    local = foreign_packages()
+    ignore = set(cfg.ignore) | set(args.ignore) | set(pacman_conf("IgnorePkg"))
+    ignore_groups = set(pacman_conf("IgnoreGroup"))
+
+    by_base: dict[str, list[LocalPkg]] = {}
+    for p in local.values():
+        if p.name in ignore or p.base in ignore or ignore_groups & set(p.groups):
+            if verbose:
+                print(f"   ignoring {p.name} (IgnorePkg/IgnoreGroup/--ignore)")
+            continue
+        by_base.setdefault(p.base, []).append(p)
+
+    if verbose:
+        msg(f"Fetching {len(by_base)} package bases from {mirror.url} ...")
+    shas = mirror.fetch(by_base)
+
+    plan: dict[str, Target] = {}
+    missing, newer, devel = [], [], []
+    for base, pkgs in sorted(by_base.items()):
+        if base not in shas:
+            missing.append(base)
+            continue
+        info = load_target(mirror, base, shas[base])
+        if not info:
+            continue
+        names = [p.name for p in pkgs if p.name in info.pkgs]
+        for p in pkgs:
+            if p.name not in info.pkgs:
+                warn(f"{p.name}: no longer produced by pkgbase {base} on the mirror")
+        if not names:
+            continue
+        cur = min((p.version for p in pkgs if p.name in names),
+                  key=_VerKey)
+        cmp = vercmp(info.version, cur)
+        if cmp > 0:
+            # Like yay: of a split package, only (re)install the parts that are outdated.
+            outdated = [p.name for p in pkgs if p.name in names and vercmp(info.version, p.version) > 0]
+            plan[base] = Target(base, shas[base], info, outdated, "upgrade", cur)
+        elif cmp < 0 and not VCS_RE.search(base):
+            newer.append(f"{base} ({cur} > {info.version})")
+        if args.devel and VCS_RE.search(base):
+            devel.append((base, info, names, cur))
+
+    if devel:
+        # Like pamac --devel: fetch the sources and run pkgver() to learn the real version.
+        if verbose:
+            msg(f"Checking {len(devel)} development package(s) for new upstream commits ...")
+        for base, info, names, cur in devel:
+            dv = devel_version(mirror, cfg, base, shas[base])
+            best = plan[base].new if base in plan else cur
+            if dv and vercmp(dv, best) > 0:
+                plan[base] = Target(base, shas[base], info, names, "devel", cur, ver=dv)
+
+    if missing:
+        warn("not on the mirror (removed from AUR or not from AUR): " + ", ".join(missing))
+    if newer:
+        warn("installed version is newer than the mirror: " + ", ".join(newer))
+    return plan
+
+
+def devel_version(mirror: Mirror, cfg: Config, base: str, sha: str) -> str | None:
+    """Version a VCS package would get now: download its sources and run pkgver()."""
+    d = cfg.builddir / base
+    mirror.export(sha, d)
+    r = run(["makepkg", "--nobuild", "--nodeps", "--skipinteg", "--noprepare", "--noconfirm"],
+            check=False, cwd=d)
+    if r.returncode != 0:
+        last = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["?"]
+        warn(f"{base}: could not check for new upstream commits ({last[0]})")
+        return None
+    s = run(["makepkg", "--printsrcinfo"], check=False, cwd=d)
+    return SrcInfo(s.stdout).version if s.returncode == 0 else None
+
+
+def local_target(d: Path, names: list[str] | None = None) -> Target:
+    """A target built from existing files in d (pamac build --no-clone, or the current dir)."""
+    if not (d / "PKGBUILD").is_file():
+        raise Fatal(f"no PKGBUILD in {d}")
+    r = run(["makepkg", "--printsrcinfo"], check=False, cwd=d)
+    if r.returncode != 0:
+        raise Fatal(f"{d}/PKGBUILD: makepkg --printsrcinfo failed:\n{r.stderr.strip()}")
+    info = SrcInfo(r.stdout)
+    pkgnames = [n for n in (names or []) if n in info.pkgs] or list(info.pkgs)
+    return Target(info.pkgbase, "", info, pkgnames, "install", installed_version(pkgnames[0]),
+                  local_dir=d)
+
+
+def find_installs(mirror: Mirror, names: list[str], verbose: bool = True) -> dict[str, Target]:
+    if verbose:
+        msg(f"Fetching {len(names)} package bases from {mirror.url} ...")
+    shas = mirror.fetch(names)
+    bases = {n: n for n in names if n in shas}
+    idx = None
+    if len(bases) < len(names):
+        # Not a pkgbase: maybe a split package of another one, if the index has seen it.
+        idx = Index(mirror.url)
+        if idx.supported:
+            idx.refresh()
+            for n in names:
+                if n not in bases and (b := idx.base_of(n)):
+                    bases[n] = b
+            shas.update(mirror.fetch({b for b in bases.values() if b not in shas}))
+    unknown = [n for n in names if bases.get(n) not in shas]
+    if unknown:
+        hint = ("\n   (for a split package of another package base, run "
+                "'mirraur search --update-index' once, so mirraur knows which base builds it)"
+                if idx and idx.supported and not idx.full else "")
+        raise Fatal(f"target not found: {', '.join(unknown)}{hint}")
+    plan: dict[str, Target] = {}
+    infos: dict[str, SrcInfo | None] = {}
+    for n in names:
+        b = bases[n]
+        if b not in infos:
+            infos[b] = load_target(mirror, b, shas[b])
+        info = infos[b]
+        if not info:
+            continue
+        # Like yay -S: install the package of that name. Only a bare pkgbase that is
+        # not itself a package name means "all packages of this base".
+        pkgnames = [n] if n in info.pkgs else list(info.pkgs)
+        if b in plan:
+            plan[b].names = list(dict.fromkeys(plan[b].names + pkgnames))
+        else:
+            plan[b] = Target(b, shas[b], info, pkgnames, "install", installed_version(pkgnames[0]))
+    return plan
+
+
+def resolve_deps(mirror: Mirror, plan: dict[str, Target], nocheck: bool,
+                 local_dir: Path | None = None) -> None:
+    """Add AUR dependencies that are neither installed nor in the repos.
+
+    With local_dir (build --no-clone), dependencies come from local_dir/<name> when present.
+    """
+    queue = list(plan)
+    while queue:
+        provided = {}   # name -> pkgbase, for packages already in the plan
+        siblings = {}   # name -> (pkgbase, pkgname), other split packages of planned bases
+        for t in plan.values():
+            for pn in t.info.pkgs:
+                for n in t.info.provides([pn]):
+                    if pn in t.names:
+                        provided.setdefault(n, t.pkgbase)
+                    else:
+                        siblings.setdefault(n, (t.pkgbase, pn))
+
+        open_deps: list[tuple[str, str]] = []
+        for base in queue:
+            t = plan[base]
+            for d in t.info.deps(t.names, nocheck):
+                prov = provided.get(dep_name(d))
+                if prov:
+                    if prov != base:
+                        t.needs.add(prov)
+                else:
+                    open_deps.append((base, d))
+
+        unsat = unsatisfied([d for _, d in open_deps])
+        wanted: dict[str, list[str]] = {}
+        queue = []
+        for base, d in open_deps:
+            if d not in unsat or in_repos(d):
+                continue
+            n = dep_name(d)
+            if n in siblings:
+                # Another split package of a PKGBUILD we build anyway: just install it too.
+                sb, pn = siblings[n]
+                if pn not in plan[sb].names:
+                    plan[sb].names.append(pn)
+                    plan[sb].asdeps.add(pn)
+                    queue.append(sb)
+                if sb != base:
+                    plan[base].needs.add(sb)
+            else:
+                wanted.setdefault(n, []).append(base)
+        if not wanted:
+            queue = list(dict.fromkeys(queue))
+            continue
+
+        msg(f"Looking up AUR dependencies: {', '.join(sorted(wanted))}")
+        if local_dir:
+            for name in [n for n in wanted if (local_dir / n / "PKGBUILD").is_file()]:
+                t = local_target(local_dir / name, [name])
+                t.kind, t.asdeps = ("upgrade" if t.old else "dep"), {name}
+                plan.setdefault(t.pkgbase, t)
+                queue.append(t.pkgbase)
+                for u in wanted.pop(name):
+                    plan[u].needs.add(t.pkgbase)
+            if not wanted:
+                queue = list(dict.fromkeys(queue))
+                continue
+        shas = mirror.fetch(wanted)
+        local = foreign_packages()
+        problems = []
+        for name, users in wanted.items():
+            info = load_target(mirror, name, shas[name]) if name in shas else None
+            if not info or name not in info.pkgs:
+                problems.append(f"{name} (needed by {', '.join(users)})")
+                continue
+            if name in plan:
+                if name not in plan[name].names:
+                    plan[name].names.append(name)
+                    plan[name].asdeps.add(name)
+            else:
+                old = local[name].version if name in local else None
+                plan[name] = Target(name, shas[name], info, [name], "upgrade" if old else "dep",
+                                    old, asdeps={name})
+            queue.append(name)
+            for u in users:
+                plan[u].needs.add(name)
+        queue = list(dict.fromkeys(queue))
+        if problems:
+            raise Fatal("cannot find these dependencies in the repos or on the mirror:\n  "
+                        + "\n  ".join(problems)
+                        + "\n(the mirror is indexed by pkgbase: if one of these is a split package "
+                          "or a 'provides' of another pkgbase, install that pkgbase first with "
+                          "'mirraur install <pkgbase>')")
+
+
+def build_order(plan: dict[str, Target]) -> list[Target]:
+    order, done, visiting = [], set(), set()
+
+    def visit(base: str, chain: list[str]):
+        if base in done:
+            return
+        if base in visiting:
+            raise Fatal("dependency cycle: " + " -> ".join(chain + [base]))
+        visiting.add(base)
+        for dep in sorted(plan[base].needs):
+            visit(dep, chain + [base])
+        visiting.discard(base)
+        done.add(base)
+        order.append(plan[base])
+
+    for base in sorted(plan):
+        visit(base, [])
+    return order
+
+
+# --------------------------------------------------------------------------
+# Review
+
+def review_text(mirror: Mirror, cfg: Config, t: Target) -> str:
+    color_flag = "--color=always" if TTY else "--color=never"
+    head = color("1;35", f"===== {t.pkgbase}  {t.old or '(new)'} -> {t.new} =====") + "\n"
+    if t.local_dir:
+        return head + f"(local build files in {t.local_dir})\n" + (t.local_dir / "PKGBUILD").read_text()
+
+    old = mirror.built_sha(t.pkgbase)
+    if old and old != t.sha:
+        d = mirror.git("diff", color_flag, old, t.sha, "--", ".", ":!.SRCINFO").stdout
+        return head + "(changes since mirraur last built it)\n" + (d or "(no PKGBUILD changes)\n")
+
+    for tmpl in cfg.review_dirs:
+        clone = Path(os.path.expanduser(tmpl.format(pkgbase=t.pkgbase, user=USER, cache=XDG_CACHE)))
+        if not (clone / ".git").exists():
+            continue
+        r = run(["git", "-C", str(clone), "archive", "--format=tar", "HEAD"], check=False, binary=True)
+        if r.returncode != 0:
+            continue
+        with tempfile.TemporaryDirectory(prefix="mirraur-") as tmp:
+            extract_tar(r.stdout, Path(tmp, "installed"))
+            mirror.export(t.sha, Path(tmp, "mirror"))
+            for side in ("installed", "mirror"):
+                Path(tmp, side, ".SRCINFO").unlink(missing_ok=True)
+            d = run(["git", "diff", "--no-index", color_flag, "installed", "mirror"],
+                    check=False, cwd=tmp).stdout
+        return head + f"(changes vs. last build in {clone})\n" + (d or "(no PKGBUILD changes)\n")
+
+    pkgbuild = mirror.show(t.sha, "PKGBUILD") or "(no PKGBUILD?)"
+    return head + "(nothing to diff against, full PKGBUILD)\n" + pkgbuild
+
+
+def show_reviews(mirror: Mirror, cfg: Config, targets: list[Target]) -> None:
+    page("\n".join(review_text(mirror, cfg, t) for t in targets))
+
+
+# --------------------------------------------------------------------------
+# Build and install
+
+def makepkg_cmd(cfg: Config, args) -> list[str]:
+    # Without pamac, makepkg installs missing repo dependencies itself (through pacman).
+    # With pamac, mirraur installs them through pamac first (repo_dep_cmds).
+    syncdeps = [] if PM.pamac else ["--syncdeps"]
+    cmd = ["makepkg", *syncdeps, "--force", "--cleanbuild", *cfg.makepkg_args]
+    if args.noconfirm:
+        cmd.append("--noconfirm")
+    return cmd
+
+
+def install_cmds(cfg: Config, args, t: Target, files: dict[str, str], have: set[str]) -> list[list[str]]:
+    """Commands that install one built pkgbase.
+
+    Upgraded packages keep their install reason (explicit/dependency): neither pamac
+    nor pacman changes it unless told to, same as with yay. New packages come in as
+    explicit, except the ones pulled in only as dependencies.
+
+    pamac: new dependencies first, in their own `pamac install --as-deps`, then the rest
+    (pamac can't change a reason after the fact). pacman: one `pacman -U` transaction,
+    then `pacman -D --asdeps` for the new dependencies.
+    """
+    deps = [n for n in files if n not in have and n in t.asdeps]
+    rest = [n for n in files if n not in deps]
+    if PM.pamac:
+        base = [*PM.pamac, "install", "--no-upgrade"]
+        base += ["--no-confirm"] if args.noconfirm else []
+        base += ["--overwrite", ",".join(args.overwrite)] if args.overwrite else []
+        cmds = [[*base, "--as-deps", *[files[n] for n in deps]]] if deps else []
+        if rest:
+            cmds.append([*base, *[files[n] for n in rest]])
+        return cmds
+    noconfirm = ["--noconfirm"] if args.noconfirm else []
+    overwrite = [x for g in args.overwrite for x in ("--overwrite", g)]
+    cmds = [[*PM.sudo, "pacman", "-U", *noconfirm, *overwrite, *files.values()]]
+    if deps:
+        cmds.append([*PM.sudo, "pacman", "-D", "--asdeps", *deps])
+    return cmds
+
+
+def repo_dep_cmds(cfg: Config, args, t: Target) -> list[list[str]]:
+    """With pamac: install missing repo dependencies before makepkg runs (as dependencies)."""
+    if not PM.pamac or {"--nodeps", "-d"} & set(cfg.makepkg_args):
+        return []
+    deps = t.info.deps(t.names, "--nocheck" in cfg.makepkg_args)
+    missing = [d for d in unsatisfied(deps) if in_repos(d)]
+    if not missing:
+        return []
+    return [[*PM.pamac, "install", "--no-upgrade", "--as-deps",
+             *(["--no-confirm"] if args.noconfirm else []), *missing]]
+
+
+def build(mirror: Mirror, cfg: Config, args, t: Target) -> dict[str, Path] | None:
+    """Build one pkgbase. Returns {pkgname: package file} for the names we want."""
+    d = t.dir(cfg)
+    if not t.local_dir:
+        mirror.export(t.sha, d)
+    for c in repo_dep_cmds(cfg, args, t):
+        msg(f"Installing repo dependencies of {t.pkgbase}")
+        if run(c, check=False, capture=False).returncode != 0:
+            error(f"installing repo dependencies failed for {t.pkgbase}")
+            return None
+    cmd = makepkg_cmd(cfg, args)
+    msg(f"Building {t.pkgbase} {t.new} in {d}")
+    if run(cmd, check=False, capture=False, cwd=d).returncode != 0:
+        error(f"makepkg failed for {t.pkgbase}")
+        return None
+
+    # makepkg rewrites pkgver in the PKGBUILD for VCS packages, so ask it again after building.
+    files = run(["makepkg", "--packagelist"], cwd=d).stdout.split()
+    out = {}
+    for f in files:
+        if not os.path.exists(f):
+            continue
+        name = (pkg_file_info(f).get("pkgname") or [""])[0]
+        if name in t.names:
+            out[name] = Path(f)
+    lost = set(t.names) - set(out)
+    if lost:
+        error(f"{t.pkgbase}: makepkg did not produce {', '.join(sorted(lost))}")
+        return None
+    return out
+
+
+def install(cfg: Config, args, t: Target, files: dict[str, Path]) -> bool:
+    if t.kind == "devel":
+        built = pkg_file_info(str(next(iter(files.values()))))["pkgver"][0]
+        if vercmp(built, t.old or "0") <= 0:
+            print(f"   {t.pkgbase} is up to date ({built})")
+            return True
+
+    msg(f"Installing {', '.join(f.name for f in files.values())}")
+    for cmd in install_cmds(cfg, args, t, {n: str(f) for n, f in files.items()}, installed_names()):
+        if run(cmd, check=False, capture=False).returncode != 0:
+            error(f"'{shlex.join(cmd[:5])} ...' failed for {t.pkgbase}")
+            return False
+    return True
+
+
+def keep_built(cfg: Config, args) -> bool:
+    if getattr(args, "keep", None) is not None:
+        return args.keep
+    return cfg.keep_built if cfg.keep_built is not None else pamac_flag("KeepBuiltPkgs")
+
+
+def after_install_cmds(cfg: Config, args, files: list[str]) -> list[list[str]]:
+    """Like pamac: with --keep / KeepBuiltPkgs, copy built packages into pacman's cache."""
+    if not keep_built(cfg, args):
+        return []
+    cache = (pacman_conf("CacheDir") or ["/var/cache/pacman/pkg/"])[0]
+    return [[*PM.sudo, "cp", "--", *files, cache]]
+
+
+def finish_built(cfg: Config, args, files: dict[str, Path]) -> None:
+    for cmd in after_install_cmds(cfg, args, [str(f) for f in files.values()]):
+        if run(cmd, check=False, capture=False).returncode != 0:
+            warn("copying built packages to the pacman cache failed")
+    if not keep_built(cfg, args):
+        builddir = cfg.builddir.resolve()
+        for f in files.values():
+            if builddir in f.resolve().parents:  # never delete files outside our build dir
+                f.unlink(missing_ok=True)
+
+
+def download_sources(mirror: Mirror, cfg: Config, t: Target) -> bool:
+    """--download-only: fetch build files and sources, build and install nothing."""
+    d = t.dir(cfg)
+    if not t.local_dir:
+        mirror.export(t.sha, d)
+    msg(f"Downloading sources of {t.pkgbase} {t.new} into {d}")
+    return run(["makepkg", "--verifysource", "--noconfirm"], check=False, capture=False, cwd=d).returncode == 0
+
+
+def import_pgp_keys(args, order: list[Target]) -> None:
+    """Offer to import missing validpgpkeys before building, like yay does.
+
+    Without them makepkg cannot verify signed sources and stops. The keys come from
+    your gpg's configured keyserver (keyserver.ubuntu.com by default), not from the AUR.
+    """
+    if not shutil.which("gpg"):
+        return
+    wanted: dict[str, list[str]] = {}
+    for t in order:
+        for k in t.info.get(None, "validpgpkeys"):
+            wanted.setdefault(k, []).append(t.pkgbase)
+    missing = {k: v for k, v in wanted.items()
+               if run(["gpg", "--list-keys", k], check=False).returncode != 0}
+    if not missing:
+        return
+    msg("PGP keys needed to verify sources:")
+    for k, users in missing.items():
+        print(f"   {k}  (needed by {', '.join(users)})")
+    if not args.noconfirm and ask("Import them with gpg --recv-keys?", "Yn") == "n":
+        return
+    if run(["gpg", "--recv-keys", *missing], check=False, capture=False).returncode != 0:
+        warn("importing some PGP keys failed; makepkg will stop for packages that need them")
+
+
+def execute(mirror: Mirror, cfg: Config, args, plan: dict[str, Target]) -> int:
+    order = build_order(plan)
+    print_plan(order)
+    if args.dry_run:
+        return dry_run(cfg, args, order)
+    if not args.noconfirm:
+        while True:
+            a = ask("Proceed? (d = review PKGBUILD changes)", "Ynd")
+            if a == "d":
+                show_reviews(mirror, cfg, order)
+            elif a == "n":
+                return 1
+            else:
+                break
+
+    import_pgp_keys(args, order)
+    failed: set[str] = set()
+    done = []
+    for t in order:
+        blocked = t.needs & failed
+        if blocked:
+            warn(f"skipping {t.pkgbase}: depends on failed {', '.join(sorted(blocked))}")
+            failed.add(t.pkgbase)
+            continue
+        if args.download_only:
+            if download_sources(mirror, cfg, t):
+                done.append(t.pkgbase)
+            else:
+                failed.add(t.pkgbase)
+            continue
+        files = build(mirror, cfg, args, t)
+        if files is None or not install(cfg, args, t, files):
+            failed.add(t.pkgbase)
+            continue
+        finish_built(cfg, args, files)
+        if t.sha:
+            mirror.mark_built(t.pkgbase, t.sha)
+        if cfg.clean_build and not t.local_dir:
+            shutil.rmtree(t.dir(cfg), ignore_errors=True)
+        done.append(t.pkgbase)
+
+    print()
+    if done:
+        msg(f"Done: {', '.join(done)}")
+    if any(t.kind == "dep" and t.pkgbase in done for t in order):
+        print("   AUR dependencies were installed as dependencies; "
+              "'pacman -Qdtq' lists orphans you can remove later.")
+    if failed:
+        error(f"failed: {', '.join(sorted(failed))}")
+        return 1
+    return 0
+
+
+def dry_run(cfg: Config, args, order: list[Target]) -> int:
+    msg("Dry run: nothing is built or installed. Would run, in this order:")
+    have = installed_names()
+    for t in order:
+        src = f"mirror commit {t.sha[:12]}" if t.sha else f"local files in {t.local_dir}"
+        print(f"   {color('1', t.pkgbase)}  ({src})")
+        if args.download_only:
+            print(f"     cd {t.dir(cfg)} && makepkg --verifysource --noconfirm")
+            continue
+        for c in repo_dep_cmds(cfg, args, t):
+            print(f"     {shlex.join(c)}")
+        print(f"     cd {t.dir(cfg)} && {shlex.join(makepkg_cmd(cfg, args))}")
+        if t.kind == "devel":
+            print(f"     # then install only if the built version is newer than {t.old}")
+        files = {n: f"<{n}-{t.new}-*.pkg.tar.*>" for n in t.names}
+        for cmd in install_cmds(cfg, args, t, files, have) + after_install_cmds(cfg, args, list(files.values())):
+            print(f"     {shlex.join(cmd)}")
+        kept = [n for n in t.names if n in have]
+        if kept:
+            print(f"     # keeps current install reason of: {', '.join(kept)}")
+        if cfg.clean_build and not t.local_dir:
+            print(f"     rm -rf {shlex.quote(str(t.dir(cfg)))}")
+        have |= set(t.names)
+    return 0
+
+
+def print_plan(order: list[Target]) -> None:
+    msg(f"{len(order)} package base(s) to build:")
+    w = max(len(t.pkgbase) for t in order)
+    for t in order:
+        tag = {"dep": "  [new dependency]", "devel": "  [new upstream commits]"}.get(t.kind, "")
+        old = color("31", t.old) if t.old else color("2", "(new)")
+        names = f"  ({', '.join(t.names)})" if t.names != [t.pkgbase] else ""
+        print(f"   {t.pkgbase.ljust(w)}  {old} -> {color('32', t.new)}{names}{tag}")
+
+
+# --------------------------------------------------------------------------
+# Repo side (delegated to pamac / pacman: it doesn't need the AUR)
+
+def repo_updates() -> list[tuple[str, str, str, str]]:
+    """Pending repo updates as (name, old, new, repo), without touching the system databases."""
+    env = {**os.environ, "LC_ALL": "C"}
+    if PM.pamac:
+        r = PM.query("checkupdates", "--no-aur")
+        if r.returncode not in (0, 100):
+            warn("pamac checkupdates failed; repo updates not shown")
+        return [m.groups() for line in r.stdout.splitlines()
+                if (m := re.match(r"^(\S+)\s+(\S+)\s+-> (\S+)\s+(\S+)\s*$", line))]
+    if shutil.which("checkupdates"):  # pacman-contrib
+        r = run(["checkupdates"], check=False, env=env)
+        return [(*m.groups(), "repos") for line in r.stdout.splitlines()
+                if (m := re.match(r"^(\S+) (\S+) -> (\S+)$", line))]
+    warn("neither pamac nor checkupdates (pacman-contrib) found; repo updates not shown")
+    return []
+
+
+def print_updates(rows: list[tuple[str, str, str, str]], quiet: bool) -> None:
+    """Same layout as pamac checkupdates."""
+    if quiet:
+        for n, old, new, _ in rows:
+            print(f"{n}  {old} -> {new}")
+        return
+    if not rows:
+        print("Your system is up to date.")
+        return
+    print(f"{len(rows)} available update{'s' if len(rows) != 1 else ''}:")
+    wn = max(36, max(len(r[0]) for r in rows) + 2)
+    wv = max(26, max(len(x) for r in rows for x in r[1:3]) + 2)
+    for n, old, new, repo in rows:
+        print(f"{n.ljust(wn)}{old.ljust(wv)}-> {new.ljust(wv)}{repo}")
+
+
+# --------------------------------------------------------------------------
+# Actions (same names and options as pamac)
+
+def cmd_checkupdates(args, cfg: Config, mirror: Mirror) -> int:
+    rows = repo_updates()
+    if args.aur:
+        plan = find_upgrades(mirror, cfg, args, verbose=False)
+        local = foreign_packages()
+        rows += sorted((n, local[n].version, t.new, "AUR") for t in plan.values() for n in t.names)
+    print_updates(rows, args.quiet)
+    return 100 if rows else 0
+
+
+def system_upgrade_cmd(args) -> list[str]:
+    """Repo upgrade: pamac upgrade --no-aur when pamac is installed, else pacman -Syu."""
+    if PM.pamac:
+        cmd = [*PM.pamac, "upgrade", "--no-aur"]
+        cmd += {"force": ["--force-refresh"], "no": ["--no-refresh"]}.get(args.refresh, [])
+        cmd += ["--enable-downgrade"] if args.downgrade else []
+        cmd += ["--download-only"] if args.download_only else []
+        cmd += ["--ignore", ",".join(args.ignore)] if args.ignore else []
+        cmd += ["--overwrite", ",".join(args.overwrite)] if args.overwrite else []
+        cmd += ["--no-confirm"] if args.noconfirm else []
+        return cmd
+    flags = "-S" + {"force": "yy", "no": ""}.get(args.refresh, "y") + "u"
+    flags += "u" if args.downgrade else ""
+    flags += "w" if args.download_only else ""
+    cmd = [*PM.sudo, "pacman", flags]
+    cmd += ["--noconfirm"] if args.noconfirm else []
+    cmd += ["--ignore", ",".join(args.ignore)] if args.ignore else []
+    cmd += [x for g in args.overwrite for x in ("--overwrite", g)]
+    return cmd
+
+
+def cmd_upgrade(args, cfg: Config, mirror: Mirror) -> int:
+    # 1. Repo packages first, so AUR packages get built against current libraries.
+    pac = system_upgrade_cmd(args)
+    if args.dry_run:
+        rows = repo_updates()
+        msg(f"Repo packages: {len(rows)} update(s)" + (":" if rows else ""))
+        for n, old, new, repo in rows:
+            print(f"   {n}  {old} -> {new}  ({repo})")
+        print(f"   would run: {shlex.join(pac)}")
+    else:
+        msg("Upgrading repo packages")
+        if run(pac, check=False, capture=False).returncode != 0:
+            raise Fatal("repo upgrade failed or was cancelled; AUR packages left alone")
+    if not args.aur:
+        return 0
+
+    # 2. AUR packages from the mirror.
+    plan = find_upgrades(mirror, cfg, args)
+    if not plan:
+        msg("AUR packages are up to date.")
+        return 0
+    resolve_deps(mirror, plan, "--nocheck" in cfg.makepkg_args)
+    return execute(mirror, cfg, args, plan)
+
+
+PKGFILE_RE = re.compile(r"\.pkg\.tar(\.[A-Za-z0-9]+)?$")
+
+
+def repo_install_cmds(args, targets: list[str]) -> list[list[str]]:
+    """Install repo packages (names, groups, provides) and package files or URLs."""
+    if PM.pamac:
+        cmd = [*PM.pamac, "install"]
+        cmd += ["--as-deps"] if args.asdeps else ["--as-explicit"] if args.asexplicit else []
+        cmd += [] if args.upgrade is None else ["--upgrade" if args.upgrade else "--no-upgrade"]
+        cmd += ["--download-only"] if args.download_only else []
+        cmd += ["--no-confirm"] if args.noconfirm else []
+        cmd += ["--overwrite", ",".join(args.overwrite)] if args.overwrite else []
+        cmd += ["--ignore", ",".join(args.ignore)] if args.ignore else []
+        return [cmd + targets]
+    opts = ["--asdeps"] if args.asdeps else ["--asexplicit"] if args.asexplicit else []
+    opts += ["--downloadonly"] if args.download_only else []
+    opts += ["--noconfirm"] if args.noconfirm else []
+    opts += [x for g in args.overwrite for x in ("--overwrite", g)]
+    files = [t for t in targets if "/" in t or PKGFILE_RE.search(t)]
+    names = [t for t in targets if t not in files]
+    cmds = []
+    if names:
+        sync = "-Syu" if args.upgrade else "-S"
+        ignore = ["--ignore", ",".join(args.ignore)] if args.ignore else []
+        cmds.append([*PM.sudo, "pacman", sync, *opts, *ignore, "--", *names])
+    if files:
+        cmds.append([*PM.sudo, "pacman", "-U", *opts, "--", *files])
+    return cmds
+
+
+def cmd_install(args, cfg: Config, mirror: Mirror) -> int:
+    """Repo packages through pamac/pacman; everything the repos don't have, from the AUR mirror."""
+    if not args.packages:
+        # Like pamac build: use the PKGBUILD in the current directory.
+        t = local_target(Path.cwd())
+        repo, plan = [], {t.pkgbase: t}
+    else:
+        # Decided per name up front, with a silent read-only query: falling back after a
+        # failed pamac/pacman run would also build from the AUR when you just said "no".
+        repo = [p for p in args.packages if "/" in p or PKGFILE_RE.search(p) or in_repos(p)]
+        aur = [p for p in args.packages if p not in repo]
+        if not aur:
+            plan = {}
+        elif args.no_clone:
+            plan = {}
+            for n in aur:
+                t = local_target(cfg.builddir / n, [n])
+                plan[t.pkgbase] = t
+        else:
+            plan = find_installs(mirror, aur)
+    if plan:
+        if args.asdeps:
+            for t in plan.values():
+                t.asdeps |= set(t.names)
+        # Fails on a missing dependency before anything is installed.
+        resolve_deps(mirror, plan, "--nocheck" in cfg.makepkg_args,
+                     local_dir=cfg.builddir if args.no_clone else None)
+
+    if repo:
+        cmds = repo_install_cmds(args, repo)
+        if args.dry_run:
+            msg("Dry run: from the repos, would run:")
+            for c in cmds:
+                print(f"     {shlex.join(c)}")
+        else:
+            for c in cmds:
+                rc = run(c, capture=False, check=False).returncode
+                if rc != 0:
+                    if plan:
+                        error("installing from the repos failed; AUR packages not built")
+                    return rc
+    if not plan:
+        return 0
+    return execute(mirror, cfg, args, plan)
+
+
+def cmd_clone(args, cfg: Config, mirror: Mirror) -> int:
+    plan = find_installs(mirror, args.packages, verbose=not args.quiet)
+    if args.recurse:
+        resolve_deps(mirror, plan, "--nocheck" in cfg.makepkg_args)
+    for t in build_order(plan):
+        d = cfg.builddir / t.pkgbase
+        if args.clone_overwrite and d.exists():
+            shutil.rmtree(d)
+        mirror.export(t.sha, d)
+        if not args.quiet:
+            print(f"{t.pkgbase} {t.new}  ->  {d}")
+    return 0
+
+
+INFO_FIELDS = [("Description", "pkgdesc"), ("URL", "url"), ("Licenses", "license"),
+               ("Groups", "groups"), ("Provides", "provides"), ("Depends On", "depends"),
+               ("Optional Dependencies", "optdepends"), ("Make Dependencies", "makedepends"),
+               ("Check Dependencies", "checkdepends"), ("Conflicts With", "conflicts"),
+               ("Replaces", "replaces"), ("Architecture", "arch")]
+
+
+def cmd_info(args, cfg: Config, mirror: Mirror) -> int:
+    rc = 0
+    env = {**os.environ, "LC_ALL": "C"}
+    aur_names = []
+    for n in args.packages:
+        r = PM.query("info", "--no-aur", n) if PM.pamac else run(["pacman", "-Si", "--", n], check=False, env=env)
+        if r.returncode == 0 and r.stdout.strip():
+            print(r.stdout.rstrip() + "\n")
+        elif args.aur:
+            aur_names.append(n)
+        else:
+            error(f"target not found: {n}")
+            rc = 1
+    if not aur_names:
+        return rc
+    shas = mirror.fetch(aur_names)
+    bases = {n: n for n in aur_names if n in shas}
+    idx = None
+    if len(bases) < len(aur_names):
+        # Not a pkgbase: maybe a split package of another one. The index knows, if it has seen it.
+        idx = Index(cfg.mirror)
+        if idx.supported:
+            idx.refresh()
+            for n in aur_names:
+                if n not in bases and (b := idx.base_of(n)):
+                    bases[n] = b
+            shas.update(mirror.fetch(set(bases.values()) - set(shas)))
+    local = {p.name: p for p in foreign_packages().values()}
+    for n in aur_names:
+        base = bases.get(n)
+        info = load_target(mirror, base, shas[base]) if base in shas else None
+        if not info:
+            hint = (" (for a split package, run 'mirraur search --update-index' once, so mirraur "
+                    "knows which package base builds it)" if idx and idx.supported and not idx.full else "")
+            error(f"target not found: {n}{hint}")
+            rc = 1
+            continue
+        date = mirror.git("log", "-1", "--format=%ci", shas[base]).stdout.strip()
+        for pkg in ([n] if n in info.pkgs else list(info.pkgs)):
+            rows = [("Name", pkg), ("Version", info.version), ("Repository", "AUR (git mirror)")]
+            rows += [(label, "  ".join(info.get(pkg, key)) or "None") for label, key in INFO_FIELDS]
+            rows += [("Package Base", info.pkgbase),
+                     ("Installed", local[pkg].version if pkg in local else "No"),
+                     ("Last Modified", date), ("Mirror Commit", shas[base])]
+            for label, val in rows:
+                print(f"{label.ljust(22)}: {val}")
+            print()
+    return rc
+
+
+def print_hit(name: str, version: str, desc: str, installed: bool, repo: str = "AUR") -> None:
+    """One search result in pamac's layout."""
+    width = shutil.get_terminal_size((80, 24)).columns if TTY else 80
+    left = f"{name}  {version}" + ("  [Installed]" if installed else "")
+    print(left + "  " + repo.rjust(max(0, width - len(left) - 2)))
+    for line in textwrap.wrap(desc, max(20, width - 4)):
+        print("    " + line)
+
+
+def cmd_search(args, cfg: Config, mirror: Mirror) -> int:
+    idx = Index(cfg.mirror)
+    if args.update_index:
+        idx.build()
+        msg(f"Search index: {sum(len(e['names']) for e in idx.pkgs.values())} packages "
+            f"from {len(idx.pkgs)} package bases")
+        if not args.terms:
+            return 0
+    elif not args.terms:
+        raise Fatal("no search terms given")
+    found = False
+    if PM.pamac:
+        r = PM.query("search", "--no-aur", *(["-q"] if args.quiet else []), *args.terms)
+        if r.returncode == 0 and r.stdout.strip():
+            print(r.stdout.rstrip())
+            found = True
+    else:
+        r = run(["pacman", "-Ss" + ("q" if args.quiet else ""), *args.terms], check=False)
+        if r.returncode == 0:
+            print(r.stdout.rstrip())
+            found = True
+    if not args.aur:
+        return 0 if found else 1
+    local = {p.name for p in foreign_packages().values()}
+
+    if not idx.supported:
+        # One repo per package: nothing to list, so only exact package base names can be found.
+        warn("this mirror can't be listed: only exact package base names are found in the AUR")
+        shas = mirror.fetch(args.terms)
+        for n in args.terms:
+            info = load_target(mirror, n, shas[n]) if n in shas else None
+            for pkg in (info.pkgs if info else ()):
+                found = True
+                if args.quiet:
+                    print(pkg)
+                else:
+                    print_hit(pkg, info.version, " ".join(info.get(pkg, "pkgdesc")), pkg in local)
+        return 0 if found else 1
+
+    idx.refresh()
+    if not idx.full:
+        warn("searching AUR package base names only. To also search descriptions and split "
+             "packages, build the full index once: mirraur search --update-index")
+    for n, b in idx.search(args.terms):
+        found = True
+        if args.quiet:
+            print(n)
+        else:
+            e = idx.pkgs[b]
+            print_hit(n, e["version"], e["names"][n]["desc"], n in local)
+    return 0 if found else 1
+
+
+# --------------------------------------------------------------------------
+# CLI
+
+# Actions that only concern repo packages: they work without the AUR, so hand them to pamac.
+PAMAC_ACTIONS = ("reinstall", "remove", "list", "clean")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", type=Path, default=CONFIG, metavar="FILE",
+                        help=f"mirraur config file (default: {CONFIG})")
+    common.add_argument("--mirror", metavar="URL",
+                        help="mirror: one repo with a branch per pkgbase, or a URL template with {pkgbase}")
+
+    p = argparse.ArgumentParser(
+        prog="mirraur", usage="mirraur [-h] [--install | --uninstall] [--user] action ...",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="pamac-compatible AUR helper that works through a git mirror of the AUR,\n"
+                    "for when aur.archlinux.org is unreachable.\n"
+                    f"Default mirror: {DEFAULT_MIRROR}",
+        epilog=f"Repo-only actions ({', '.join(PAMAC_ACTIONS)}) are passed to pamac unchanged.\n"
+               "Every action also takes --config FILE and --mirror URL; "
+               "'mirraur ACTION --help' shows its options.\n"
+               f"Config file: {CONFIG} (optional; 'mirraur --install' writes one listing\n"
+               "every setting with its default and an explanation)")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--install", action="store_true",
+                   help=f"install this script as {SYSTEM_BIN}/mirraur (with sudo), or with --user "
+                        f"as ~/.local/bin/mirraur; also writes a commented config file with "
+                        f"the defaults, if you have none")
+    g.add_argument("--uninstall", action="store_true", help="remove what --install installed")
+    p.add_argument("--user", action="store_true", help="with --install/--uninstall: ~/.local/bin, no root")
+    sub = p.add_subparsers(dest="cmd", metavar="action")
+
+    def action(name, text, aliases=()):
+        return sub.add_parser(name, aliases=list(aliases), parents=[common], help=text, description=text)
+
+    def aur_opts(a, default=True):
+        a.add_argument("--aur", "-a", dest="aur", action="store_true", default=default,
+                       help="include the AUR (default)")
+        a.add_argument("--no-aur", dest="aur", action="store_false", help="do not include the AUR")
+
+    def devel_opts(a):
+        a.add_argument("--devel", dest="devel", action="store_true", default=pamac_flag("CheckAURVCSUpdates"),
+                       help="also check development packages (-git etc.) for new upstream commits")
+        a.add_argument("--no-devel", dest="devel", action="store_false",
+                       help="do not check development packages")
+
+    def builddir_opt(a):
+        a.add_argument("--builddir", type=Path, metavar="DIR",
+                       help=f"build directory (default: {TMP_BUILDDIR} if /tmp is a tmpfs, "
+                            f"else {CACHE / 'build'})")
+
+    def confirm_opt(a):
+        a.add_argument("--no-confirm", dest="noconfirm", action="store_true",
+                       help="bypass any and all confirmation messages")
+
+    def dry_opt(a):
+        a.add_argument("--dry-run", "-d", action="store_true",
+                       help="only print what would be done but do not run anything")
+
+    a = action("checkupdates", "Safely check for updates without modifying the databases "
+                               "(exit code is 100 if updates are available)")
+    builddir_opt(a), aur_opts(a)
+    a.add_argument("--quiet", "-q", action="store_true", help="only print one line per update")
+    devel_opts(a)
+
+    a = action("upgrade", "Upgrade your system: repo packages, then AUR packages from the mirror",
+               aliases=["update"])
+    a.add_argument("--force-refresh", dest="refresh", action="store_const", const="force",
+                   help="force the refresh of the databases")
+    a.add_argument("--no-refresh", dest="refresh", action="store_const", const="no",
+                   help="do not refresh the databases")
+    a.add_argument("--enable-downgrade", dest="downgrade", action="store_true",
+                   help="enable repo package downgrades")
+    a.add_argument("--disable-downgrade", dest="downgrade", action="store_false",
+                   help="disable repo package downgrades")
+    a.add_argument("--download-only", "-w", action="store_true",
+                   help="download packages and sources but do not build or install anything")
+    dry_opt(a)
+    a.add_argument("--ignore", action="append", default=[], metavar="PACKAGE(S)",
+                   help="ignore a package upgrade, several can be separated with a comma")
+    a.add_argument("--overwrite", action="append", default=[], metavar="GLOB",
+                   help="overwrite conflicting files, several globs can be separated with a comma")
+    confirm_opt(a), aur_opts(a), devel_opts(a), builddir_opt(a)
+
+    a = action("install", "Install packages: from the repos if they have them, else built from the "
+                          "AUR mirror along with their AUR dependencies. Without package names, build "
+                          "and install the PKGBUILD in the current directory")
+    g = a.add_mutually_exclusive_group()
+    g.add_argument("--as-deps", dest="asdeps", action="store_true",
+                   help="mark all packages installed as a dependency")
+    g.add_argument("--as-explicit", dest="asexplicit", action="store_true",
+                   help="mark all repo packages explicitly installed (new AUR packages always are)")
+    a.add_argument("--upgrade", dest="upgrade", action="store_const", const=True, default=None,
+                   help="repo packages: also upgrade the system")
+    a.add_argument("--no-upgrade", dest="upgrade", action="store_const", const=False,
+                   help="repo packages: do not check for updates")
+    a.add_argument("--ignore", action="append", default=[], metavar="PACKAGE(S)",
+                   help="repo packages: ignore a package upgrade, several can be separated with a comma")
+    a.add_argument("--overwrite", action="append", default=[], metavar="GLOB",
+                   help="overwrite conflicting files, several globs can be separated with a comma")
+    a.add_argument("--download-only", "-w", action="store_true",
+                   help="download packages and AUR sources but do not build or install anything")
+    builddir_opt(a)
+    a.add_argument("--keep", "-k", dest="keep", action="store_true", default=None,
+                   help="keep built AUR packages in the pacman cache after installation")
+    a.add_argument("--no-keep", dest="keep", action="store_false",
+                   help="do not keep built AUR packages after installation")
+    dry_opt(a)
+    a.add_argument("--no-clone", action="store_true",
+                   help="AUR packages: do not fetch build files from the mirror, only use the files "
+                        "in the build directory")
+    confirm_opt(a)
+    a.add_argument("packages", nargs="*", metavar="package")
+
+    a = action("clone", "Clone or sync packages build files from the AUR mirror")
+    builddir_opt(a)
+    a.add_argument("--recurse", "-r", action="store_true", help="also clone needed AUR dependencies")
+    a.add_argument("--quiet", "-q", action="store_true", help="do not print any output")
+    a.add_argument("--overwrite", dest="clone_overwrite", action="store_true",
+                   help="overwrite existing files")
+    a.add_argument("packages", nargs="+", metavar="package")
+
+    a = action("info", "Display package details, multiple packages can be specified")
+    aur_opts(a)
+    a.add_argument("packages", nargs="+", metavar="package")
+
+    a = action("search", "Search for packages, multiple terms can be specified. AUR: package names; "
+                         "also descriptions once the full index is built with --update-index")
+    aur_opts(a)
+    a.add_argument("--quiet", "-q", action="store_true", help="only print names")
+    a.add_argument("--update-index", action="store_true",
+                   help="build or update the full AUR search index (first time: about a minute, "
+                        "~140 MB download, ~50 MB on disk); it is then kept up to date automatically")
+    a.add_argument("terms", nargs="*", metavar="term")
+    return p
+
+
+DEFAULTS = dict(noconfirm=False, dry_run=False, devel=False, ignore=[], overwrite=[],
+                asdeps=False, asexplicit=False, upgrade=None,
+                download_only=False, keep=None, no_clone=False, aur=True, refresh=None,
+                downgrade=False, quiet=False, builddir=None, packages=[])
+
+
+SYSTEM_BIN = Path("/usr/local/bin")  # /usr/bin belongs to pacman; hand-installed programs go here
+USER_BIN = Path.home() / ".local" / "bin"
+
+
+CONFIG_TEMPLATE = """\
+# mirraur configuration (TOML). Every setting is commented out and shows its
+# default: uncomment a line to change it. Delete this file to start over;
+# 'mirraur --install' writes a fresh one when there is none.
+
+# Git mirror of the AUR: one repo with a branch per package base (the GitHub
+# layout)...
+#mirror = "https://github.com/archlinux/aur.git"
+# ...or one repo per package, with {pkgbase} replaced by the package base:
+#mirror = "https://my-mirror.example/{pkgbase}.git"
+
+# Packages never to upgrade, on top of IgnorePkg / IgnoreGroup in pacman.conf.
+#ignore = []
+
+# Extra makepkg flags, e.g. ["--nocheck"].
+#makepkg_args = []
+
+# Command that runs another command as root: "sudo", "doas" or "run0".
+#sudo = "sudo"
+
+# What changes the system: "auto" (pamac if installed, else pacman), "pamac"
+# or "pacman".
+#backend = "auto"
+
+# pamac command, if it isn't "pamac" in your PATH.
+#pamac = "pamac"
+
+# Where packages are built. Default: /tmp/mirraur-<uid> when /tmp is a tmpfs
+# (built in RAM, gone after a reboot), else ~/.cache/mirraur/build.
+#builddir = "~/.cache/mirraur/build"
+
+# Delete a package's build files (sources, build tree, package file) once it
+# is installed: "auto" (only when the build dir is on a tmpfs), true or false.
+#clean_build = "auto"
+
+# Keep built packages in pacman's cache, /var/cache/pacman/pkg, so you can
+# downgrade later. Default: KeepBuiltPkgs from /etc/pamac.conf (off there).
+#keep_built = false
+
+# Local cache of the PKGBUILDs fetched from the mirror. It also remembers what
+# was built last, for the PKGBUILD diffs at the confirmation prompt.
+#repo = "~/.cache/mirraur/mirror.git"
+
+# Other AUR helpers' clones, used for PKGBUILD diffs of packages mirraur hasn't
+# built yet. {cache} = ~/.cache, {user} = your user name.
+#review_dirs = ["{cache}/yay/{pkgbase}", "{cache}/paru/clone/{pkgbase}", "/var/tmp/pamac-build-{user}/{pkgbase}"]
+"""
+
+
+def write_default_config() -> None:
+    """Give the user a config file listing every setting, unless they already have one."""
+    if os.geteuid() == 0:
+        print(f"   no config written: running as root (run 'mirraur --install' as your user "
+              f"to get {CONFIG.relative_to(Path.home()) if Path.home() in CONFIG.parents else CONFIG})")
+        return
+    if CONFIG.exists():
+        print(f"   config: {CONFIG} (already there, left as it is)")
+        return
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text(CONFIG_TEMPLATE)
+    msg(f"Wrote the config file with all settings at their defaults: {CONFIG}")
+
+
+def self_install(remove: bool, user: bool) -> int:
+    """Copy this script to /usr/local/bin (or ~/.local/bin), or remove it from there."""
+    dest = (USER_BIN if user else SYSTEM_BIN) / "mirraur"
+    src = Path(__file__).resolve()
+    root = not user and os.geteuid() != 0 and not os.access(dest.parent, os.W_OK)
+    sudo = shlex.split(Config.load(CONFIG).sudo) if root else []
+    if remove:
+        if not dest.exists():
+            error(f"{dest} is not installed")
+            return 1
+        msg(f"Removing {dest}")
+        run([*sudo, "rm", "-f", "--", str(dest)], capture=False)
+        if CACHE.exists():
+            print(f"   your cache ({CACHE}) and config ({CONFIG.parent}) are left in place")
+        return 0
+    if dest.exists() and dest.resolve() == src:
+        msg(f"{dest} is already this script")
+        write_default_config()
+        return 0
+    owner = run(["pacman", "-Qqo", "--", str(dest)], check=False) if dest.exists() else None
+    if owner and owner.returncode == 0:
+        raise Fatal(f"{dest} belongs to the package '{owner.stdout.strip()}'; remove that first")
+    msg(f"Installing {src} as {dest}" + (f" (with {sudo[0]})" if sudo else ""))
+    if run([*sudo, "install", "-Dm755", "--", str(src), str(dest)], capture=False, check=False).returncode:
+        raise Fatal("installing failed")
+    found = shutil.which("mirraur")
+    if dest.parent.resolve() not in [Path(d).resolve() for d in os.environ.get("PATH", "").split(":") if d]:
+        warn(f"{dest.parent} is not in your PATH; add it, e.g. in ~/.profile: "
+             f'export PATH="{dest.parent}:$PATH"')
+    elif found and Path(found).resolve() != dest.resolve():
+        warn(f"'mirraur' in your PATH is still {found}, which comes first")
+    write_default_config()
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] in PAMAC_ACTIONS:
+        if not shutil.which("pamac"):
+            raise Fatal(f"'{sys.argv[1]}' is a repo action and needs pamac; use pacman instead")
+        os.execvp("pamac", ["pamac", *sys.argv[1:]])
+
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.install or args.uninstall:
+        if args.cmd:
+            parser.error("--install/--uninstall take no action")
+        return self_install(args.uninstall, args.user)
+    if args.user:
+        parser.error("--user only goes with --install or --uninstall")
+    if not args.cmd:
+        parser.print_help()
+        return 1
+    for k, v in DEFAULTS.items():
+        if not hasattr(args, k):
+            setattr(args, k, v)
+    args.cmd = {"update": "upgrade"}.get(args.cmd, args.cmd)
+    args.ignore = [x for i in args.ignore for x in i.split(",") if x]
+    args.overwrite = [x for i in args.overwrite for x in i.split(",") if x]
+
+    if os.geteuid() == 0:
+        raise Fatal("don't run mirraur as root: makepkg refuses to; mirraur asks for root itself when needed")
+    for tool in ("git", "makepkg", "pacman", "vercmp"):
+        if not shutil.which(tool):
+            raise Fatal(f"'{tool}' not found")
+
+    cfg = Config.load(args.config)
+    if args.mirror:
+        cfg.mirror = args.mirror
+    if args.builddir:
+        cfg.builddir = args.builddir.expanduser().resolve()
+    elif cfg.builddir is None:
+        cfg.builddir = default_builddir()
+    if cfg.clean_build in (None, "auto"):
+        cfg.clean_build = fs_type(cfg.builddir) == "tmpfs"
+    elif not isinstance(cfg.clean_build, bool):
+        raise Fatal(f'clean_build must be "auto", true or false, not {cfg.clean_build!r}')
+    if cfg.builddir == TMP_BUILDDIR and args.cmd in ("install", "upgrade", "clone", "checkupdates"):
+        private_dir(cfg.builddir)
+    PM.setup(cfg)
+    mirror = Mirror(cfg.mirror, cfg.repo)
+    return {"checkupdates": cmd_checkupdates, "upgrade": cmd_upgrade, "install": cmd_install,
+            "clone": cmd_clone, "info": cmd_info, "search": cmd_search}[args.cmd](args, cfg, mirror)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Fatal as e:
+        error(str(e))
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print()
+        sys.exit(130)

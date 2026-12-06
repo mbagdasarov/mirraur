@@ -1,0 +1,7 @@
+#!/bin/bash
+# Stand-in for pamac in tests: read-only actions run the real pamac,
+# actions that would change the system are only recorded.
+case "$1" in
+    list|info|search|checkupdates) exec pamac "$@" ;;
+esac
+printf 'pamac %s\n' "$*" >> "${FAKESUDO_LOG:?FAKESUDO_LOG is not set}"

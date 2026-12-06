@@ -1,0 +1,3 @@
+#!/bin/bash
+# Stand-in for sudo in tests: records the command instead of running it.
+printf '%s\n' "$*" >> "${FAKESUDO_LOG:?FAKESUDO_LOG is not set}"
